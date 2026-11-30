@@ -59,7 +59,7 @@ try:
     ET_TZ = ZoneInfo("America/New_York")
 except ZoneInfoNotFoundError:
     sys.exit("Claude Pulse needs time-zone data. Run:  python -m pip install tzdata")
-VERSION = "1.5.2"
+VERSION = "1.6.0"
 REPO = "hardwaremack-prog/claude-pulse"
 REPO_BRANCH = "main"
 
@@ -75,6 +75,7 @@ DEFAULT_CONFIG = {
     "openrouter_api_key": "",
     "openrouter_models": [],
     "claude_usage_auto": True,
+    "claude_token_refresh": True,
     # Anthropic's announced peak window (Mar 2026): weekdays 5-11 AM Pacific = 8 AM-2 PM Eastern.
     # 5-hour sessions drain faster then; weekly limits are the same at any hour.
     "peak_hours": {"tz": "America/Los_Angeles", "days": [0, 1, 2, 3, 4], "start_hour": 5, "end_hour": 11},
@@ -1130,20 +1131,91 @@ def claude_cred_paths():
 def read_claude_token():
     for p in claude_cred_paths():
         try:
-            with open(p) as f:
+            with open(p, encoding="utf-8") as f:
                 o = (json.load(f) or {}).get("claudeAiOauth") or {}
         except (FileNotFoundError, PermissionError, ValueError):
             continue
         if o.get("accessToken"):
-            return {"token": o["accessToken"], "expires": (o.get("expiresAt") or 0) / 1000 or None,
+            return {"token": o["accessToken"], "refresh": o.get("refreshToken"),
+                    "expires": (o.get("expiresAt") or 0) / 1000 or None,
                     "plan": o.get("subscriptionType"), "path": p}
     return None
+
+
+# Claude Code's sign-in token lasts about 8 hours and Claude Code only renews it while it runs.
+# We renew it the same way Claude Code does (its refresh token + its public client id) and write
+# the new tokens back to the same file, so Claude Code keeps working with them too.
+CC_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+TOKEN_URLS = ["https://platform.claude.com/v1/oauth/token", "https://console.anthropic.com/v1/oauth/token"]
+REFRESH_LOCK = threading.Lock()
+
+
+class SignInExpired(Exception):
+    pass
+
+
+def save_claude_tokens(path, access, refresh, expires_in):
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    o = data.setdefault("claudeAiOauth", {})
+    o["accessToken"] = access
+    if refresh:
+        o["refreshToken"] = refresh
+    if expires_in:
+        o["expiresAt"] = int((time.time() + float(expires_in)) * 1000)
+    tmp = path + ".pulse-tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def refresh_claude_token(old):
+    with REFRESH_LOCK:
+        # Claude Code (or an earlier call) may have renewed it already: use that instead.
+        cur = read_claude_token()
+        if cur and cur["token"] != old["token"] and (cur["expires"] or 0) > time.time() + 120:
+            return cur
+        cur = cur or old
+        if not cur.get("refresh"):
+            raise SignInExpired("no refresh token saved")
+        body = json.dumps({"grant_type": "refresh_token", "refresh_token": cur["refresh"],
+                           "client_id": CC_CLIENT_ID}).encode()
+        last = None
+        for url in TOKEN_URLS:
+            try:
+                _, _, b = fetch(url, data=body, method="POST", timeout=20,
+                                headers={"Content-Type": "application/json", "Accept": "application/json"})
+                j = json.loads(b)
+                break
+            except urllib.error.HTTPError as e:
+                if e.code in (400, 401, 403):
+                    # The refresh token itself was refused: a real sign-in is needed.
+                    raise SignInExpired(f"renewal refused (HTTP {e.code})")
+                last = e
+            except Exception as e:
+                last = e
+        else:
+            raise RuntimeError(f"couldn't reach the sign-in server: {last}")
+        if not j.get("access_token"):
+            raise SignInExpired("renewal returned no token")
+        save_claude_tokens(cur["path"], j["access_token"], j.get("refresh_token"), j.get("expires_in"))
+        job_ok("token_refresh", "renewed")
+        return read_claude_token()
 
 
 def meter_label(key):
     if key in METER_NAMES:
         return METER_NAMES[key]
     return key.replace("seven_day_", "Weekly · ").replace("_", " ")
+
+
+def fetch_usage(token):
+    return fetch_json(USAGE_URL, headers={"Authorization": "Bearer " + token,
+                                          "anthropic-beta": "oauth-2025-04-20", "Accept": "application/json"})
 
 
 def collect_plan_usage():
@@ -1156,17 +1228,31 @@ def collect_plan_usage():
         set_state("plan_usage", {"status": "no_claude_code", "at": now})
         return
     prev = STATE.get("plan_usage") or {}
-    try:
-        j = fetch_json(USAGE_URL, headers={"Authorization": "Bearer " + cred["token"],
-                                           "anthropic-beta": "oauth-2025-04-20", "Accept": "application/json"})
-    except urllib.error.HTTPError as e:
-        status = "expired" if e.code in (401, 403) else "error"
-        set_state("plan_usage", {"status": status, "at": now, "code": e.code, "plan": cred.get("plan"),
-                                 "token_expires": cred.get("expires"),
+    renew = CFG.get("claude_token_refresh", True)
+
+    def fail(status, note, code=None):
+        set_state("plan_usage", {"status": status, "at": now, "code": code, "note": note, "plan": cred.get("plan"),
                                  "last_ok": prev.get("last_ok"), "meters": prev.get("meters")})
-        if status == "error":
-            raise RuntimeError(f"usage endpoint HTTP {e.code}")
-        return
+
+    try:
+        # Renew a few minutes before it runs out.
+        if renew and cred.get("expires") and cred["expires"] < time.time() + 300:
+            cred = refresh_claude_token(cred)
+        try:
+            j = fetch_usage(cred["token"])
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403) and renew:
+                cred = refresh_claude_token(cred)
+                j = fetch_usage(cred["token"])
+            else:
+                raise
+    except SignInExpired as e:
+        return fail("expired", str(e))
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            return fail("expired", f"HTTP {e.code}", e.code)
+        fail("error", f"HTTP {e.code}", e.code)
+        raise RuntimeError(f"usage endpoint HTTP {e.code}")
     meters = []
     for k, v in (j or {}).items():
         if isinstance(v, dict) and v.get("utilization") is not None:
@@ -1179,7 +1265,8 @@ def collect_plan_usage():
     DB_.execute("INSERT INTO usage_hist(ts, meter, pct) VALUES(?,?,?)",
                 [(now, m["key"], m["pct"]) for m in meters], many=True)
     set_state("plan_usage", {"status": "ok", "at": now, "last_ok": now, "plan": cred.get("plan"),
-                             "token_expires": cred.get("expires"), "meters": meters})
+                             "token_expires": cred.get("expires"), "meters": meters,
+                             "auto_renew": bool(renew)})
 
 
 # --------------------------------------------------------------------------- news

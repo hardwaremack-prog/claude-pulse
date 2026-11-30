@@ -527,12 +527,12 @@ function renderUsage() {
   const live = pu.status === "ok" || ((pu.status === "expired" || pu.status === "error") && pu.meters?.length);
   let h = "";
   if (pu.status === "expired")
-    h += `<div class="warnbox">Claude Code's sign-in on ${HOST()} has expired, so usage can't be read right now${pu.last_ok ? " (last reading " + esc(ago(pu.last_ok)) + ")" : ""}. Open ${TERMINAL()} on ${HOST()} and run <code>claude</code> once. It refreshes the sign-in, and this updates within 5 minutes.</div>`;
+    h += `<div class="warnbox">Claude Code's sign-in on ${HOST()} needs a fresh login, so usage can't be read right now${pu.last_ok ? " (last reading " + esc(ago(pu.last_ok)) + ")" : ""}${pu.note ? ` <span class="dim">(${esc(pu.note)})</span>` : ""}. Open ${TERMINAL()}, run <code>claude</code>, type <code>/login</code> and sign in. After that Claude Pulse keeps it renewed by itself.</div>`;
   else if (pu.status === "error")
     h += `<div class="errbox">Couldn't read usage from Anthropic (${esc(S.jobs.plan_usage?.err || "HTTP " + pu.code)}). Showing the last reading.</div>`;
   if (live) {
     const plan = pu.plan ? pu.plan.charAt(0).toUpperCase() + pu.plan.slice(1) + " plan · " : "";
-    h += `<div class="muted" style="font-size:12px;margin-bottom:8px">${esc(plan)}live from your Claude Code sign-in · ${esc(ago(pu.last_ok || pu.at))}</div>`;
+    h += `<div class="muted" style="font-size:12px;margin-bottom:8px">${esc(plan)}live from your Claude Code sign-in${pu.auto_renew ? " (renews itself)" : ""} · ${esc(ago(pu.last_ok || pu.at))}</div>`;
     h += pu.meters.map(m => usageBar(m.label, m.pct, m.resets && m.resets > S.now ? m.resets : null, m.resets && m.resets <= S.now ? "Reset — refreshing…" : null)).join("");
     $("#btnUsage").style.display = "none"; $("#usageForm").classList.remove("open");
   } else {

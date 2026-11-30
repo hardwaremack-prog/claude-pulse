@@ -118,7 +118,8 @@ Claude has no official API for plan usage. Claude Pulse reads it the way Claude 
 That's all. Every 5 minutes the dashboard reads the sign-in Claude Code saved in `~/.claude/.credentials.json` and fetches your session and weekly usage, with reset times. The token stays on the Pi: it's only sent to Anthropic, never to the web page.
 
 - This uses an **undocumented** endpoint, so Anthropic could change it at any time. If it stops working, the card falls back to typing the numbers in by hand (**Update** button, numbers from Claude → Settings → Usage).
-- If the card says the sign-in has **expired**, run `claude` once in a terminal on the Pi to refresh it.
+- Claude Code's sign-in token only lasts about 8 hours, so Claude Pulse **renews it automatically** the same way Claude Code does, and saves the new token back to the same file so Claude Code keeps working with it. To turn that off, set `"claude_token_refresh": false`.
+- If the card says the sign-in **needs a fresh login**, run `claude`, type `/login` and sign in again. After that it keeps itself renewed.
 - To turn this off, set `"claude_usage_auto": false` in the config.
 
 ## Peak hours

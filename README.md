@@ -31,6 +31,7 @@ A local dashboard for Anthropic and Claude that runs on a Raspberry Pi 5, any Li
 - **Incident timeline.** A 4-day outage bar and uptime % for each component, built from incident reports plus the Pi's own checks every 2 minutes.
 - **Model speed and load.** Live from OpenRouter's real traffic to each Claude model: uptime with no key, plus time to first token and tokens per second with a free OpenRouter key. Each model is compared with its usual speed and labeled Faster than usual, Normal, Busy or Very busy. Includes 4-day charts and a "busiest hours" heatmap.
 - **Your usage and resets.** Live 5-hour session and weekly usage with reset countdowns and a 4-day chart, read automatically through Claude Code's sign-in on the Pi. API rate-limit headroom appears too if you add an Anthropic API key.
+- **Claude Code tokens and cost.** Like `ccusage`: tokens and the API-equivalent dollar cost today, this month and all time, cost per day for the last 30 days, a by-model breakdown, and a by-month table (input, output, cache create, cache read, total, cost).
 - **Best time to use Claude.** Shows whether it's peak or off-peak right now with a countdown, a week grid (Eastern time) of Anthropic's peak window combined with the speed this Pi has measured, and the quickest off-peak windows in the next 48 hours.
 - **Release radar.** Checks the Claude model list every hour (OpenRouter's public list, or Anthropic's with a key) and flags any new model, plus headlines about releases.
 - **News.** Headlines from the last week, filterable by Releases, Stock and Outages.
@@ -121,6 +122,15 @@ That's all. Every 5 minutes the dashboard reads the sign-in Claude Code saved in
 - Claude Code's sign-in token only lasts about 8 hours, so Claude Pulse **renews it automatically** the same way Claude Code does, and saves the new token back to the same file so Claude Code keeps working with it. To turn that off, set `"claude_token_refresh": false`.
 - If the card says the sign-in **needs a fresh login**, run `claude`, type `/login` and sign in again. After that it keeps itself renewed.
 - To turn this off, set `"claude_usage_auto": false` in the config.
+
+## Claude Code tokens and cost
+
+Claude Code logs every reply it gets, with token counts, under `~/.claude/projects` (on Windows `%USERPROFILE%\.claude\projects`). Claude Pulse reads those logs the way `ccusage` does: it adds up new lines every 5 minutes, skips duplicates, and prices them with LiteLLM's public price list, refreshed daily. Nothing to install, and no Node or `npx` needed.
+
+- The dollar figure is what the usage **would cost at pay-as-you-go API prices**. On a Pro/Max plan you pay the flat subscription instead.
+- Only Claude Code on the computer running Claude Pulse is counted. claude.ai chats aren't logged locally.
+- To include another computer's Claude Code, add its log folder (for example a network share of its `~/.claude/projects`) to `claude_log_dirs` in the config, or install Claude Pulse on that computer too.
+- To hide the card, set `"claude_code_stats": false`.
 
 ## Peak hours
 

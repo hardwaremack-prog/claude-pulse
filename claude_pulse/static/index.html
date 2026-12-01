@@ -103,6 +103,12 @@ form.usage .full{grid-column:span 2;display:flex;gap:8px;justify-content:flex-en
 .speedbar{height:6px;background:var(--panel2);border-radius:4px;overflow:hidden;width:90px;display:inline-block;vertical-align:middle;margin-left:6px}
 .speedbar>div{height:100%;background:var(--teal)}
 @media(max-width:640px){#modelTable .hide-sm{display:none}.speedbar{display:none}main{padding:12px 10px 30px}.card{padding:14px}.big{font-size:34px}}
+.cc-row{display:grid;grid-template-columns:3fr 2fr;gap:18px}
+@media(max-width:900px){.cc-row{grid-template-columns:1fr}}
+.cc-col{min-width:0}
+.mbar{margin:7px 0}
+.mbar .top{display:flex;justify-content:space-between;gap:8px;font-size:13px}
+.mbar .bar{height:8px;margin:4px 0 0}
 footer{grid-column:span 12;color:var(--dim);font-size:12px;text-align:center;padding-top:6px}
 .empty{color:var(--dim);font-size:13px;padding:20px 0;text-align:center}
 </style>
@@ -192,6 +198,20 @@ footer{grid-column:span 12;color:var(--dim);font-size:12px;text-align:center;pad
       <h2 style="margin-top:16px">API rate limits <span class="right muted" id="rlAt"></span></h2>
       <div id="rateLimits"></div>
     </div>
+  </section>
+
+  <!-- CLAUDE CODE TOKENS & COST -->
+  <section class="card span12" id="ccCard">
+    <h2>Claude Code tokens &amp; cost <span class="right muted" id="ccNote"></span></h2>
+    <div id="ccMsg"></div>
+    <div class="stats" id="ccStats"></div>
+    <div class="cc-row">
+      <div class="cc-col"><h2 style="margin-top:10px">Cost per day · last 30 days <span class="right muted">API prices</span></h2><div class="chart" id="ccDaily"></div></div>
+      <div class="cc-col"><h2 style="margin-top:10px" id="ccModelsTitle">By model · this month</h2><div id="ccModels"></div></div>
+    </div>
+    <h2 style="margin-top:14px">By month</h2>
+    <div style="overflow-x:auto"><table id="ccTable"></table></div>
+    <div class="note" id="ccFoot"></div>
   </section>
 
   <!-- INCIDENT TIMELINE -->
@@ -356,7 +376,7 @@ function renderState() {
   if (S.jobs.stock?.err && q.price == null) $("#stockStats").insertAdjacentHTML("beforebegin", `<div class="errbox" id="stockErr">Couldn't get the ANT price yet: ${esc(S.jobs.stock.err)}</div>`);
   renderUpdateBtn();
 
-  renderStatus(); renderModels(); renderUsage(); renderRadar(); renderNews(); renderFooter(); renderBestTime();
+  renderStatus(); renderModels(); renderUsage(); renderRadar(); renderNews(); renderFooter(); renderBestTime(); renderCC();
 }
 
 function renderStockChart() {
@@ -681,6 +701,76 @@ function renderBestTime() {
     <div class="note">Peak hours are Anthropic's announced window (${ph ? `weekdays ${ph.start_hour}–${ph.end_hour} ${ph.tz.includes("Los_Angeles") ? "PT, 8 AM–2 PM ET" : ph.tz}` : "not set"}): your 5-hour session drains faster then, off-peak it lasts longer. Weekly limits are the same at any hour.</div>`;
 }
 
+
+// ---------- Claude Code tokens & cost (like ccusage)
+const fmtTok = v => v == null ? "—" : v >= 1e9 ? (v / 1e9).toFixed(2) + "B" : v >= 1e6 ? (v / 1e6).toFixed(1) + "M" : v >= 1e3 ? (v / 1e3).toFixed(1) + "K" : String(v);
+const fmtCost = v => v == null ? "—" : "$" + v.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
+const fmtInt = v => v == null ? "—" : Number(v).toLocaleString();
+function barChart(el, bars, opts = {}) {
+  el.innerHTML = "";
+  if (!bars.length || !bars.some(b => b.v > 0)) { el.innerHTML = `<div class="empty">${esc(opts.empty || "No usage yet.")}</div>`; return; }
+  const W = Math.max(280, el.clientWidth), Hh = opts.height || 180, L = 52, R = 8, T = 8, B = 24;
+  const max = Math.max(...bars.map(b => b.v)) * 1.08 || 1;
+  const bw = (W - L - R) / bars.length;
+  let h = "";
+  for (let i = 0; i <= 4; i++) { const v = max * i / 4, y = T + (1 - i / 4) * (Hh - T - B);
+    h += `<line x1="${L}" x2="${W - R}" y1="${y}" y2="${y}" stroke="#332d27"/><text x="${L - 6}" y="${y + 4}" fill="#7a6e63" font-size="11" text-anchor="end">${esc(opts.yFmt(v))}</text>`; }
+  bars.forEach((b, i) => {
+    const x = L + i * bw, bh = (b.v / max) * (Hh - T - B), y = Hh - B - bh;
+    h += `<rect data-i="${i}" x="${x + bw * 0.12}" y="${y}" width="${Math.max(1, bw * 0.76)}" height="${Math.max(0, bh)}" rx="2" fill="${b.hi ? "#e07a52" : "#b4643f"}"/>`;
+    if (b.label) h += `<text x="${x + bw / 2}" y="${Hh - 7}" fill="#7a6e63" font-size="11" text-anchor="middle">${esc(b.label)}</text>`;
+  });
+  const NS = "http://www.w3.org/2000/svg"; const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${Hh}`); svg.setAttribute("height", Hh); svg.innerHTML = h; el.appendChild(svg);
+  const tip = document.createElement("div"); tip.className = "tip"; el.appendChild(tip);
+  svg.addEventListener("mousemove", ev => {
+    const r = svg.getBoundingClientRect(); const mx = (ev.clientX - r.left) * W / r.width; const i = Math.floor((mx - L) / bw);
+    if (i < 0 || i >= bars.length) { tip.style.display = "none"; return; }
+    tip.innerHTML = opts.tip(bars[i]); tip.style.display = "block";
+    tip.style.left = Math.min(r.width - tip.offsetWidth - 4, Math.max(4, (L + i * bw + bw) * r.width / W + 6)) + "px"; tip.style.top = "4px";
+  });
+  svg.addEventListener("mouseleave", () => tip.style.display = "none");
+}
+function renderCC() {
+  const c = S.cc_usage || {};
+  const show = $("#ccCard");
+  if (c.status === "off") { show.style.display = "none"; return; }
+  show.style.display = "";
+  if (c.status !== "ok") {
+    $("#ccMsg").innerHTML = `<div class="note" style="margin-top:0">${c.status === "no_logs"
+      ? `No Claude Code logs on ${HOST()} yet. These numbers come from Claude Code's own log files (the same ones <code>ccusage</code> reads), so they fill in as you use Claude Code here.`
+      : "Reading Claude Code's logs…"}</div>`;
+    ["#ccStats", "#ccDaily", "#ccModels", "#ccTable"].forEach(id => $(id).innerHTML = ""); $("#ccFoot").textContent = ""; $("#ccNote").textContent = "";
+    return;
+  }
+  $("#ccMsg").innerHTML = (c.unpriced || []).length ? `<div class="warnbox">No price yet for ${esc(c.unpriced.join(", "))}, so its cost isn't included (tokens are). It fills in once LiteLLM's price list has the model.</div>` : (!c.priced ? `<div class="warnbox">Waiting for the price list, so costs show $0 for now.</div>` : "");
+  const m = c.month || {}, t = c.today || {};
+  const dayOfMonth = new Date().getDate();
+  $("#ccStats").innerHTML = [
+    ["Today", fmtCost(t.cost), `${fmtTok(t.total)} tokens`],
+    ["This month", fmtCost(m.cost), `${fmtTok(m.total)} tokens · ${fmtInt(m.msgs)} replies`],
+    ["Avg per day (month)", fmtCost(m.cost != null ? m.cost / dayOfMonth : null), `${fmtTok(m.total != null ? m.total / dayOfMonth : null)} tokens`],
+    ["All time", fmtCost(c.all?.cost), `${fmtTok(c.all?.total)} tokens since ${c.all?.since ? esc(new Date(c.all.since + "T12:00").toLocaleDateString()) : "—"}`],
+    ["Output this month", fmtTok(m.out), "tokens Claude wrote"],
+    ["Cache read this month", fmtTok(m.cread), m.total ? Math.round(m.cread / m.total * 100) + "% of all tokens" : ""],
+  ].map(([k, v, sub]) => `<div class="stat"><div class="k">${esc(k)}</div><div class="v">${v}</div><div class="dim" style="font-size:11px">${sub}</div></div>`).join("");
+  const today = new Date().toISOString().slice(0, 10);
+  barChart($("#ccDaily"), (c.daily || []).map((d, i, a) => ({v: d.cost, d, hi: i === a.length - 1,
+      label: (i % 5 === 0 || i === a.length - 1) ? new Date(d.day + "T12:00").toLocaleDateString(undefined, {month: "numeric", day: "numeric"}) : ""})),
+    {yFmt: v => "$" + (v >= 100 ? v.toFixed(0) : v.toFixed(v >= 10 ? 0 : 1)), empty: "No usage in the last 30 days.",
+     tip: b => `<div class="muted">${esc(new Date(b.d.day + "T12:00").toLocaleDateString(undefined, {weekday: "short", month: "numeric", day: "numeric"}))}</div><b>${fmtCost(b.d.cost)}</b> · ${fmtTok(b.d.total)} tokens`});
+  const bm = c.by_model || []; const maxC = Math.max(1e-9, ...bm.map(x => x.cost));
+  $("#ccModelsTitle").textContent = "By model · " + new Date(c.month_key + "-15").toLocaleDateString(undefined, {month: "long"});
+  $("#ccModels").innerHTML = bm.length ? bm.map(x => `<div class="mbar"><div class="top"><b>${esc(x.model)}</b><span>${fmtCost(x.cost)} <span class="dim">· ${fmtTok(x.total)}</span></span></div><div class="bar"><div style="width:${x.cost / maxC * 100}%"></div></div></div>`).join("") : `<div class="dim">No usage this month yet.</div>`;
+  const months = (c.months || []).slice().reverse();
+  const tot = months.reduce((a, r) => ({inp: a.inp + r.inp, out: a.out + r.out, cwrite: a.cwrite + r.cwrite, cread: a.cread + r.cread, total: a.total + r.total, cost: a.cost + r.cost}), {inp: 0, out: 0, cwrite: 0, cread: 0, total: 0, cost: 0});
+  $("#ccTable").innerHTML = `<tr><th>Month</th><th>Models</th><th class="num">Input</th><th class="num">Output</th><th class="num hide-sm">Cache create</th><th class="num hide-sm">Cache read</th><th class="num">Total tokens</th><th class="num">Cost (USD)</th></tr>`
+    + months.map(r => `<tr><td><b>${esc(r.month)}</b></td><td class="muted" style="font-size:12px">${r.models.map(esc).join("<br>")}</td><td class="num">${fmtInt(r.inp)}</td><td class="num">${fmtInt(r.out)}</td><td class="num hide-sm">${fmtInt(r.cwrite)}</td><td class="num hide-sm">${fmtInt(r.cread)}</td><td class="num">${fmtInt(r.total)}</td><td class="num"><b>${fmtCost(r.cost)}</b></td></tr>`).join("")
+    + `<tr><td><b>Total</b></td><td></td><td class="num">${fmtInt(tot.inp)}</td><td class="num">${fmtInt(tot.out)}</td><td class="num hide-sm">${fmtInt(tot.cwrite)}</td><td class="num hide-sm">${fmtInt(tot.cread)}</td><td class="num">${fmtInt(tot.total)}</td><td class="num" style="color:var(--accent2)"><b>${fmtCost(tot.cost)}</b></td></tr>`;
+  $("#ccNote").textContent = `${fmtInt(c.files)} log files on ${HOST()} · updated ${ago(c.at)}`;
+  $("#ccFoot").innerHTML = `Cost is what this Claude Code usage would cost at pay-as-you-go <b>API prices</b> (LiteLLM's price list, the same one ccusage uses). On a Pro/Max plan you pay the flat subscription instead, so this shows how much value you're getting. Only Claude Code on ${HOST()} is counted; claude.ai chats aren't logged locally.`;
+}
+
 // ---------- self-update
 let updating = false;
 function renderUpdateBtn() {
@@ -725,7 +815,7 @@ $("#usageForm").addEventListener("submit", saveUsage);
 $("#btnRefresh").onclick = async () => { const b = $("#btnRefresh"); b.disabled = true; b.textContent = "Refreshing…";
   try { await getJSON("/api/refresh", {method: "POST", body: "{}"}); } catch (e) {}
   setTimeout(async () => { await loadState(); await loadHistory(); b.disabled = false; b.textContent = "↻ Refresh"; }, 6000); };
-let rz; window.addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(renderHistory, 200); });
+let rz; window.addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(() => { renderHistory(); if (S) renderCC(); }, 200); });
 
 (async () => { await loadState(); await loadHistory(); })();
 setInterval(loadState, 15000);

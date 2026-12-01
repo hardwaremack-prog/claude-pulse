@@ -59,7 +59,7 @@ try:
     ET_TZ = ZoneInfo("America/New_York")
 except ZoneInfoNotFoundError:
     sys.exit("Claude Pulse needs time-zone data. Run:  python -m pip install tzdata")
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 REPO = "hardwaremack-prog/claude-pulse"
 REPO_BRANCH = "main"
 
@@ -76,6 +76,10 @@ DEFAULT_CONFIG = {
     "openrouter_models": [],
     "claude_usage_auto": True,
     "claude_token_refresh": True,
+    # Claude Code token/cost stats (like ccusage): read Claude Code's local logs. Extra folders
+    # (e.g. another computer's ~/.claude/projects on a network share) can be added here.
+    "claude_code_stats": True,
+    "claude_log_dirs": [],
     # Anthropic's announced peak window (Mar 2026): weekdays 5-11 AM Pacific = 8 AM-2 PM Eastern.
     # 5-hour sessions drain faster then; weekly limits are the same at any hour.
     "peak_hours": {"tz": "America/Los_Angeles", "days": [0, 1, 2, 3, 4], "start_hour": 5, "end_hour": 11},
@@ -176,6 +180,10 @@ class DB:
             CREATE INDEX IF NOT EXISTS orstat_ts ON orstat(ts);
             CREATE TABLE IF NOT EXISTS usage_hist (ts INTEGER, meter TEXT, pct REAL);
             CREATE INDEX IF NOT EXISTS usage_hist_ts ON usage_hist(ts);
+            CREATE TABLE IF NOT EXISTS cc_msg (key TEXT PRIMARY KEY, ts INTEGER, day TEXT, model TEXT,
+                inp INTEGER, out INTEGER, cwrite INTEGER, cread INTEGER, cost_logged REAL);
+            CREATE INDEX IF NOT EXISTS cc_msg_day ON cc_msg(day);
+            CREATE TABLE IF NOT EXISTS cc_file (path TEXT PRIMARY KEY, size INTEGER, mtime REAL, offset INTEGER);
             CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
             """)
             c.commit()
@@ -1269,6 +1277,184 @@ def collect_plan_usage():
                              "auto_renew": bool(renew)})
 
 
+# --------------------------------------------------------------------------- Claude Code token & cost stats
+# Same idea as ccusage: every Claude reply Claude Code receives is logged (JSON lines) under
+# ~/.claude/projects (or ~/.config/claude/projects). We read new lines incrementally, de-duplicate
+# by message + request id, and price tokens with LiteLLM's public price list. The dollar figure is
+# what the usage would cost at pay-as-you-go API prices, not what a subscription costs.
+
+PRICING_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+PRICE_FIELDS = ("input_cost_per_token", "output_cost_per_token", "cache_creation_input_token_cost",
+                "cache_read_input_token_cost")
+
+
+def cc_log_dirs():
+    dirs = []
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        for d in os.environ["CLAUDE_CONFIG_DIR"].split(","):
+            dirs.append(os.path.join(d.strip(), "projects"))
+    dirs += [os.path.expanduser("~/.claude/projects"), os.path.expanduser("~/.config/claude/projects")]
+    dirs += [os.path.expanduser(d) for d in CFG.get("claude_log_dirs") or []]
+    seen, out = set(), []
+    for d in dirs:
+        r = os.path.realpath(d)
+        if r not in seen and os.path.isdir(r):
+            seen.add(r)
+            out.append(r)
+    return out
+
+
+def collect_pricing():
+    _, _, b = fetch(PRICING_URL, timeout=60)
+    d = json.loads(b)
+    keep = {}
+    for k, v in d.items():
+        if isinstance(v, dict) and "claude" in k.lower() and v.get("input_cost_per_token") is not None:
+            keep[k] = {f: v.get(f) for f in PRICE_FIELDS}
+    if not keep:
+        raise RuntimeError("price list had no Claude models")
+    DB_.kv_set("cc_pricing", {"at": int(time.time()), "models": keep})
+
+
+def price_for(model, table):
+    m = (model or "").strip()
+    cands = [m, re.sub(r"-\d{8}$", "", m), "anthropic/" + m, "anthropic/" + re.sub(r"-\d{8}$", "", m)]
+    if not m.startswith("claude-"):
+        cands.append("claude-" + m)
+    for c in cands:
+        if c in table:
+            return table[c]
+    return None
+
+
+def cc_cost(model, inp, out, cw, cr, table):
+    p = price_for(model, table)
+    if not p:
+        return None
+    return ((inp or 0) * (p.get("input_cost_per_token") or 0) + (out or 0) * (p.get("output_cost_per_token") or 0)
+            + (cw or 0) * (p.get("cache_creation_input_token_cost") or 0)
+            + (cr or 0) * (p.get("cache_read_input_token_cost") or 0))
+
+
+def parse_cc_line(line):
+    try:
+        d = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(d, dict):
+        return None
+    msg = d.get("message")
+    if not isinstance(msg, dict):
+        return None
+    u = msg.get("usage")
+    model = msg.get("model")
+    if not isinstance(u, dict) or not model or model == "<synthetic>":
+        return None
+    ts = iso_to_ts(d.get("timestamp"))
+    if not ts:
+        return None
+    mid, rid = msg.get("id"), d.get("requestId")
+    key = f"{mid}:{rid}" if (mid and rid) else (d.get("uuid") or f"{ts}:{model}:{u.get('output_tokens')}")
+    day = datetime.fromtimestamp(ts).date().isoformat()  # this computer's local day, like ccusage
+    return (key, ts, day, model, int(u.get("input_tokens") or 0), int(u.get("output_tokens") or 0),
+            int(u.get("cache_creation_input_tokens") or 0), int(u.get("cache_read_input_tokens") or 0),
+            d.get("costUSD"))
+
+
+def collect_cc_usage():
+    if not CFG.get("claude_code_stats", True):
+        return
+    dirs = cc_log_dirs()
+    if not dirs:
+        DB_.kv_set("cc_status", {"status": "no_logs", "at": int(time.time())})
+        return
+    known = {p: (sz, mt, off) for p, sz, mt, off in DB_.query("SELECT path, size, mtime, offset FROM cc_file")}
+    added = files = 0
+    for root in dirs:
+        for dirpath, _, names in os.walk(root):
+            for n in names:
+                if not n.endswith(".jsonl"):
+                    continue
+                path = os.path.join(dirpath, n)
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                files += 1
+                sz, mt, off = known.get(path, (0, 0, 0))
+                if st.st_size == sz and st.st_mtime == mt:
+                    continue
+                if st.st_size < off:  # file was replaced/truncated: read it again
+                    off = 0
+                rows = []
+                try:
+                    with open(path, "rb") as f:
+                        f.seek(off)
+                        for raw in f:
+                            if not raw.endswith(b"\n"):
+                                break  # half-written last line: read it next time
+                            off += len(raw)
+                            r = parse_cc_line(raw.decode("utf-8", "replace"))
+                            if r:
+                                rows.append(r)
+                except OSError:
+                    continue
+                if rows:
+                    DB_.execute("INSERT OR IGNORE INTO cc_msg VALUES(?,?,?,?,?,?,?,?,?)", rows, many=True)
+                    added += len(rows)
+                DB_.execute("INSERT OR REPLACE INTO cc_file VALUES(?,?,?,?)", (path, st.st_size, st.st_mtime, off))
+    DB_.kv_set("cc_status", {"status": "ok", "at": int(time.time()), "files": files, "dirs": dirs, "added": added})
+
+
+def cc_summary():
+    st = DB_.kv_get("cc_status") or {}
+    pricing = (DB_.kv_get("cc_pricing") or {}).get("models") or {}
+    rows = DB_.query("SELECT day, model, SUM(inp), SUM(out), SUM(cwrite), SUM(cread), COUNT(*) FROM cc_msg "
+                     "GROUP BY day, model ORDER BY day")
+    if not rows:
+        return {"status": st.get("status") or ("off" if not CFG.get("claude_code_stats", True) else "waiting"),
+                "files": st.get("files"), "priced": bool(pricing)}
+    days, months, models_m, unpriced = {}, {}, {}, set()
+    for day, model, i, o, cw, cr, n in rows:
+        c = cc_cost(model, i, o, cw, cr, pricing)
+        if c is None:
+            unpriced.add(model)
+        tot = i + o + cw + cr
+        short = model.replace("claude-", "")
+        for bucket, k in ((days, day), (months, day[:7])):
+            b = bucket.setdefault(k, {"inp": 0, "out": 0, "cwrite": 0, "cread": 0, "total": 0, "cost": 0.0,
+                                      "msgs": 0, "models": set()})
+            b["inp"] += i; b["out"] += o; b["cwrite"] += cw; b["cread"] += cr; b["total"] += tot
+            b["cost"] += c or 0.0; b["msgs"] += n; b["models"].add(short)
+        mm = models_m.setdefault(day[:7], {}).setdefault(short, {"total": 0, "cost": 0.0, "out": 0})
+        mm["total"] += tot; mm["cost"] += c or 0.0; mm["out"] += o
+
+    def clean(d):
+        return {k: dict(v, models=sorted(v["models"])) for k, v in d.items()}
+    today = datetime.now().date().isoformat()
+    month = today[:7]
+    all_cost = sum(v["cost"] for v in months.values())
+    all_tok = sum(v["total"] for v in months.values())
+    last30 = sorted(days)[-1:]
+    start30 = (datetime.now().date() - timedelta(days=29))
+    daily = []
+    for k in range(30):
+        d = (start30 + timedelta(days=k)).isoformat()
+        v = days.get(d)
+        daily.append({"day": d, "cost": round(v["cost"], 4) if v else 0, "total": v["total"] if v else 0})
+    return {
+        "status": "ok", "files": st.get("files"), "dirs": st.get("dirs"), "at": st.get("at"),
+        "priced": bool(pricing), "pricing_at": (DB_.kv_get("cc_pricing") or {}).get("at"),
+        "unpriced": sorted(unpriced),
+        "today": clean(days).get(today), "month": clean(months).get(month), "month_key": month,
+        "all": {"cost": all_cost, "total": all_tok, "since": min(days) if days else None},
+        "months": [dict(v, month=k) for k, v in sorted(clean(months).items())],
+        "daily": daily,
+        "by_model": sorted(({"model": k, **v} for k, v in (models_m.get(month) or {}).items()),
+                           key=lambda x: -x["cost"]),
+    }
+
+
 # --------------------------------------------------------------------------- news
 
 RE_RELEASE = re.compile(r"\b(launch\w*|releas\w*|unveil\w*|introduc\w*|debut\w*|rolls? out|new model|announc\w*|now available)\b", re.I)
@@ -1462,6 +1648,8 @@ JOBS = [
     ("probes", collect_probes, lambda: max(5, int(CFG.get("probe_interval_min", 15))) * 60),
     ("news", collect_news, lambda: 1200),
     ("plan_usage", collect_plan_usage, lambda: 300),
+    ("cc_usage", collect_cc_usage, lambda: 300),
+    ("pricing", collect_pricing, lambda: 86400 if DB_.kv_get("cc_pricing") else 900),
     ("update_check", check_update, lambda: 6 * 3600),
     ("prune", lambda: prune(), lambda: 86400),
     ("config", reload_config, lambda: 30),
@@ -1504,7 +1692,7 @@ def scheduler():
                 threading.Thread(target=run, args=(name, fn), daemon=True, name=name).start()
         if KICK.wait(5):
             KICK.clear()
-            for name in ("stock", "peers", "status", "incidents", "news", "plan_usage", "backfill", "daily"):
+            for name in ("stock", "peers", "status", "incidents", "news", "plan_usage", "backfill", "daily", "cc_usage"):
                 next_run[name] = 0
 
 
@@ -1538,6 +1726,7 @@ def api_state():
         "news": s["news"],
         "usage": usage_view(),
         "plan_usage": s.get("plan_usage"),
+        "cc_usage": cc_summary(),
         "jobs": s["jobs"],
         "update": s.get("update"),
     }

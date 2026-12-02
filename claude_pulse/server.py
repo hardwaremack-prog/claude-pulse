@@ -59,7 +59,7 @@ try:
     ET_TZ = ZoneInfo("America/New_York")
 except ZoneInfoNotFoundError:
     sys.exit("Claude Pulse needs time-zone data. Run:  python -m pip install tzdata")
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 REPO = "hardwaremack-prog/claude-pulse"
 REPO_BRANCH = "main"
 
@@ -80,6 +80,8 @@ DEFAULT_CONFIG = {
     # (e.g. another computer's ~/.claude/projects on a network share) can be added here.
     "claude_code_stats": True,
     "claude_log_dirs": [],
+    # Show which Claude account (name/email/plan) Claude Code is signed in with.
+    "show_account": True,
     # Anthropic's announced peak window (Mar 2026): weekdays 5-11 AM Pacific = 8 AM-2 PM Eastern.
     # 5-hour sessions drain faster then; weekly limits are the same at any hour.
     "peak_hours": {"tz": "America/Los_Angeles", "days": [0, 1, 2, 3, 4], "start_hour": 5, "end_hour": 11},
@@ -1277,6 +1279,37 @@ def collect_plan_usage():
                              "auto_renew": bool(renew)})
 
 
+def claude_account():
+    """Which Claude account Claude Code is signed in with, from its own settings file (.claude.json)."""
+    if not CFG.get("show_account", True):
+        return None
+    paths = []
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        for d in os.environ["CLAUDE_CONFIG_DIR"].split(","):
+            paths.append(os.path.join(d.strip(), ".claude.json"))
+    if CFG.get("claude_credentials_path"):
+        paths.append(os.path.join(os.path.dirname(os.path.expanduser(CFG["claude_credentials_path"])), ".claude.json"))
+    paths += [os.path.expanduser("~/.claude.json"), os.path.expanduser("~/.claude/.claude.json")]
+    acct = None
+    for p in paths:
+        try:
+            with open(p, encoding="utf-8") as f:
+                a = (json.load(f) or {}).get("oauthAccount") or {}
+        except (OSError, ValueError):
+            continue
+        if a.get("emailAddress") or a.get("displayName"):
+            acct = {"email": a.get("emailAddress"), "name": a.get("displayName"),
+                    "org": a.get("organizationName"), "role": a.get("organizationRole")}
+            break
+    cred = read_claude_token()
+    plan = cred.get("plan") if cred else None
+    if not acct and not plan:
+        return None
+    acct = acct or {}
+    acct["plan"] = plan
+    return acct
+
+
 # --------------------------------------------------------------------------- Claude Code token & cost stats
 # Same idea as ccusage: every Claude reply Claude Code receives is logged (JSON lines) under
 # ~/.claude/projects (or ~/.config/claude/projects). We read new lines incrementally, de-duplicate
@@ -1727,6 +1760,7 @@ def api_state():
         "usage": usage_view(),
         "plan_usage": s.get("plan_usage"),
         "cc_usage": cc_summary(),
+        "account": claude_account(),
         "jobs": s["jobs"],
         "update": s.get("update"),
     }

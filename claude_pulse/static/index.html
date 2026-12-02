@@ -60,6 +60,7 @@ tr:last-child td{border-bottom:0}
 .bar>div{height:100%;border-radius:6px;background:linear-gradient(90deg,var(--accent2),var(--accent))}
 .bar>div.hot{background:linear-gradient(90deg,#f0a14a,var(--down))}
 .usage-row{margin-bottom:14px}
+.acct{font-size:13px;margin:0 0 10px;padding:6px 10px;background:var(--panel2);border-radius:8px;display:inline-block}
 .usage-row .top{display:flex;justify-content:space-between;gap:8px;align-items:baseline}
 .cd{font-variant-numeric:tabular-nums;font-weight:600}
 form.usage{display:none;margin-top:10px;background:var(--panel2);border-radius:10px;padding:12px;gap:10px;grid-template-columns:1fr 1fr}
@@ -203,6 +204,7 @@ footer{grid-column:span 12;color:var(--dim);font-size:12px;text-align:center;pad
   <!-- CLAUDE CODE TOKENS & COST -->
   <section class="card span12" id="ccCard">
     <h2>Claude Code tokens &amp; cost <span class="right muted" id="ccNote"></span></h2>
+    <div id="ccAcct"></div>
     <div id="ccMsg"></div>
     <div class="stats" id="ccStats"></div>
     <div class="cc-row">
@@ -537,6 +539,15 @@ function renderProbeCharts() {
 }
 
 // ---------- usage
+function acctLine() {
+  const a = S.account;
+  if (!a) return "";
+  const plan = a.plan ? a.plan.charAt(0).toUpperCase() + a.plan.slice(1) + " plan" : "";
+  const who = a.name && a.email ? `${esc(a.name)} <span class="dim">&lt;${esc(a.email)}&gt;</span>` : esc(a.email || a.name || "");
+  const org = a.org && !/['’]s Organi[sz]ation$/.test(a.org) ? ` · ${esc(a.org)}` : "";
+  if (!who && !plan) return "";
+  return `<div class="acct">👤 <b>${who || "Claude account"}</b>${org}${plan ? ` · ${esc(plan)}` : ""}</div>`;
+}
 function usageBar(label, pct, reset, note) {
   return `<div class="usage-row"><div class="top"><b>${esc(label)}</b><span>${pct == null ? "—" : Math.round(pct) + "% used"}</span></div>
     <div class="bar"><div class="${pct >= 80 ? "hot" : ""}" style="width:${Math.min(100, pct || 0)}%"></div></div>
@@ -568,7 +579,7 @@ function renderUsage() {
       if (u.weekly_model_pct != null) h += usageBar("Weekly — model-specific limit", u.weekly_model_pct, u.weekly_reset, null);
     }
   }
-  $("#usageView").innerHTML = h;
+  $("#usageView").innerHTML = acctLine() + h;
   // API rate limits: only relevant with an Anthropic API key.
   $("#rlWrap").style.display = S.config.has_key ? "" : "none";
   const rl = S.rate_limits;
@@ -736,6 +747,7 @@ function renderCC() {
   const show = $("#ccCard");
   if (c.status === "off") { show.style.display = "none"; return; }
   show.style.display = "";
+  $("#ccAcct").innerHTML = acctLine();
   if (c.status !== "ok") {
     $("#ccMsg").innerHTML = `<div class="note" style="margin-top:0">${c.status === "no_logs"
       ? `No Claude Code logs on ${HOST()} yet. These numbers come from Claude Code's own log files (the same ones <code>ccusage</code> reads), so they fill in as you use Claude Code here.`
@@ -768,7 +780,7 @@ function renderCC() {
     + months.map(r => `<tr><td><b>${esc(r.month)}</b></td><td class="muted" style="font-size:12px">${r.models.map(esc).join("<br>")}</td><td class="num">${fmtInt(r.inp)}</td><td class="num">${fmtInt(r.out)}</td><td class="num hide-sm">${fmtInt(r.cwrite)}</td><td class="num hide-sm">${fmtInt(r.cread)}</td><td class="num">${fmtInt(r.total)}</td><td class="num"><b>${fmtCost(r.cost)}</b></td></tr>`).join("")
     + `<tr><td><b>Total</b></td><td></td><td class="num">${fmtInt(tot.inp)}</td><td class="num">${fmtInt(tot.out)}</td><td class="num hide-sm">${fmtInt(tot.cwrite)}</td><td class="num hide-sm">${fmtInt(tot.cread)}</td><td class="num">${fmtInt(tot.total)}</td><td class="num" style="color:var(--accent2)"><b>${fmtCost(tot.cost)}</b></td></tr>`;
   $("#ccNote").textContent = `${fmtInt(c.files)} log files on ${HOST()} · updated ${ago(c.at)}`;
-  $("#ccFoot").innerHTML = `Cost is what this Claude Code usage would cost at pay-as-you-go <b>API prices</b> (LiteLLM's price list, the same one ccusage uses). On a Pro/Max plan you pay the flat subscription instead, so this shows how much value you're getting. Only Claude Code on ${HOST()} is counted; claude.ai chats aren't logged locally.`;
+  $("#ccFoot").innerHTML = `Cost is what this Claude Code usage would cost at pay-as-you-go <b>API prices</b> (LiteLLM's price list, the same one ccusage uses). On a Pro/Max plan you pay the flat subscription instead, so this shows how much value you're getting. Only Claude Code on ${HOST()} is counted (every account that has used it there${S.account?.email ? "; signed in now as " + esc(S.account.email) : ""}); claude.ai chats aren't logged locally.`;
 }
 
 // ---------- self-update

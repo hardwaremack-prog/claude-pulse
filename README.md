@@ -130,6 +130,7 @@ Claude Code logs every reply it gets, with token counts, under `~/.claude/projec
 - The dollar figure is what the usage **would cost at pay-as-you-go API prices**. On a Pro/Max plan you pay the flat subscription instead.
 - Only Claude Code on the computer running Claude Pulse is counted. claude.ai chats aren't logged locally.
 - To include another computer's Claude Code, add its log folder (for example a network share of its `~/.claude/projects`) to `claude_log_dirs` in the config, or install Claude Pulse on that computer too.
+- Both Claude cards show which Claude account Claude Code is signed in with (name, email and plan, from Claude Code's own `.claude.json`). To hide it, set `"show_account": false`.
 - To hide the card, set `"claude_code_stats": false`.
 
 ## Peak hours

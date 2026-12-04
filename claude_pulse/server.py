@@ -59,7 +59,7 @@ try:
     ET_TZ = ZoneInfo("America/New_York")
 except ZoneInfoNotFoundError:
     sys.exit("Claude Pulse needs time-zone data. Run:  python -m pip install tzdata")
-VERSION = "1.7.1"
+VERSION = "1.7.2"
 REPO = "hardwaremack-prog/claude-pulse"
 REPO_BRANCH = "main"
 
@@ -1263,6 +1263,11 @@ def collect_plan_usage():
             return fail("expired", f"HTTP {e.code}", e.code)
         fail("error", f"HTTP {e.code}", e.code)
         raise RuntimeError(f"usage endpoint HTTP {e.code}")
+    except Exception as e:
+        # Timeouts, network drops, the sign-in server being unreachable... Mark the reading as stale
+        # instead of silently leaving the last good numbers up as if they were current.
+        fail("error", str(e)[:160])
+        raise
     meters = []
     for k, v in (j or {}).items():
         if isinstance(v, dict) and v.get("utilization") is not None:
@@ -1271,6 +1276,7 @@ def collect_plan_usage():
     order = {"five_hour": 0, "seven_day": 1}
     meters.sort(key=lambda m: (order.get(m["key"], 2), m["key"]))
     if not meters:
+        fail("error", "usage endpoint returned no meters")
         raise RuntimeError("usage endpoint returned no meters")
     DB_.execute("INSERT INTO usage_hist(ts, meter, pct) VALUES(?,?,?)",
                 [(now, m["key"], m["pct"]) for m in meters], many=True)

@@ -560,7 +560,9 @@ function renderUsage() {
   if (pu.status === "expired")
     h += `<div class="warnbox">Claude Code's sign-in on ${HOST()} needs a fresh login, so usage can't be read right now${pu.last_ok ? " (last reading " + esc(ago(pu.last_ok)) + ")" : ""}${pu.note ? ` <span class="dim">(${esc(pu.note)})</span>` : ""}. Open ${TERMINAL()}, run <code>claude</code>, type <code>/login</code> and sign in. After that Claude Pulse keeps it renewed by itself.</div>`;
   else if (pu.status === "error")
-    h += `<div class="errbox">Couldn't read usage from Anthropic (${esc(S.jobs.plan_usage?.err || "HTTP " + pu.code)}). Showing the last reading.</div>`;
+    h += `<div class="errbox">Couldn't read usage from Anthropic (${esc(pu.note || S.jobs.plan_usage?.err || "HTTP " + pu.code)}). Showing the last reading (${esc(ago(pu.last_ok))}), so it may not match Claude's Settings → Usage. Press <b>Refresh</b> to try again.</div>`;
+  else if (pu.status === "ok" && pu.last_ok && S.now - pu.last_ok > 15 * 60)
+    h += `<div class="warnbox">The last reading was ${esc(ago(pu.last_ok))}, so it may not match Claude's Settings → Usage${S.jobs.plan_usage?.err ? ` (last try: ${esc(S.jobs.plan_usage.err)})` : ""}. Press <b>Refresh</b> to read it again.</div>`;
   if (live) {
     const plan = pu.plan ? pu.plan.charAt(0).toUpperCase() + pu.plan.slice(1) + " plan · " : "";
     h += `<div class="muted" style="font-size:12px;margin-bottom:8px">${esc(plan)}live from your Claude Code sign-in${pu.auto_renew ? " (renews itself)" : ""} · ${esc(ago(pu.last_ok || pu.at))}</div>`;

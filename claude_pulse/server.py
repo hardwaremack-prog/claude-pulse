@@ -59,7 +59,7 @@ try:
     ET_TZ = ZoneInfo("America/New_York")
 except ZoneInfoNotFoundError:
     sys.exit("Claude Pulse needs time-zone data. Run:  python -m pip install tzdata")
-VERSION = "1.7.2"
+VERSION = "1.7.3"
 REPO = "hardwaremack-prog/claude-pulse"
 REPO_BRANCH = "main"
 
@@ -1164,6 +1164,23 @@ class SignInExpired(Exception):
     pass
 
 
+class RateLimited(Exception):
+    def __init__(self, what, wait=None):
+        super().__init__(f"{what} is rate-limiting requests (HTTP 429)")
+        self.wait = wait
+
+
+def retry_after(e):
+    try:
+        return max(0, int(float(e.headers.get("Retry-After"))))
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+# After a 429, wait 5, 10, 20, 40, then 60 minutes between tries instead of retrying every 5 minutes.
+PLAN_BACKOFF = {"until": 0, "n": 0}
+
+
 def save_claude_tokens(path, access, refresh, expires_in):
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
@@ -1205,6 +1222,9 @@ def refresh_claude_token(old):
                 if e.code in (400, 401, 403):
                     # The refresh token itself was refused: a real sign-in is needed.
                     raise SignInExpired(f"renewal refused (HTTP {e.code})")
+                if e.code == 429:
+                    # Rate limited: trying the other address or retrying soon only extends the limit.
+                    raise RateLimited("Anthropic's sign-in server", retry_after(e))
                 last = e
             except Exception as e:
                 last = e
@@ -1228,6 +1248,9 @@ def fetch_usage(token):
                                           "anthropic-beta": "oauth-2025-04-20", "Accept": "application/json"})
 
 
+PLAN_FORCE = threading.Event()  # set by the Refresh button: try once even while backing off
+
+
 def collect_plan_usage():
     if not CFG.get("claude_usage_auto", True):
         set_state("plan_usage", {"status": "off"})
@@ -1237,13 +1260,16 @@ def collect_plan_usage():
     if not cred:
         set_state("plan_usage", {"status": "no_claude_code", "at": now})
         return
-    prev = STATE.get("plan_usage") or {}
+    prev = STATE.get("plan_usage") or DB_.kv_get("plan_usage_last") or {}
     renew = CFG.get("claude_token_refresh", True)
 
-    def fail(status, note, code=None):
+    def fail(status, note, code=None, retry_at=None):
         set_state("plan_usage", {"status": status, "at": now, "code": code, "note": note, "plan": cred.get("plan"),
-                                 "last_ok": prev.get("last_ok"), "meters": prev.get("meters")})
+                                 "last_ok": prev.get("last_ok"), "meters": prev.get("meters"), "retry_at": retry_at})
 
+    if now < PLAN_BACKOFF["until"] and not PLAN_FORCE.is_set():
+        return  # still waiting out a rate limit; leave the current message up
+    PLAN_FORCE.clear()
     try:
         # Renew a few minutes before it runs out.
         if renew and cred.get("expires") and cred["expires"] < time.time() + 300:
@@ -1258,11 +1284,19 @@ def collect_plan_usage():
                 raise
     except SignInExpired as e:
         return fail("expired", str(e))
-    except urllib.error.HTTPError as e:
-        if e.code in (401, 403):
-            return fail("expired", f"HTTP {e.code}", e.code)
-        fail("error", f"HTTP {e.code}", e.code)
-        raise RuntimeError(f"usage endpoint HTTP {e.code}")
+    except (RateLimited, urllib.error.HTTPError) as e:
+        if isinstance(e, urllib.error.HTTPError) and e.code != 429:
+            if e.code in (401, 403):
+                return fail("expired", f"HTTP {e.code}", e.code)
+            fail("error", f"HTTP {e.code}", e.code)
+            raise RuntimeError(f"usage endpoint HTTP {e.code}")
+        PLAN_BACKOFF["n"] += 1
+        wait = (e.wait if isinstance(e, RateLimited) else retry_after(e)) or 0
+        wait = max(wait, min(3600, 300 * 2 ** (PLAN_BACKOFF["n"] - 1)))
+        PLAN_BACKOFF["until"] = now + wait
+        what = str(e) if isinstance(e, RateLimited) else "Anthropic's usage server is rate-limiting requests (HTTP 429)"
+        fail("error", what, 429, PLAN_BACKOFF["until"])
+        return
     except Exception as e:
         # Timeouts, network drops, the sign-in server being unreachable... Mark the reading as stale
         # instead of silently leaving the last good numbers up as if they were current.
@@ -1280,9 +1314,11 @@ def collect_plan_usage():
         raise RuntimeError("usage endpoint returned no meters")
     DB_.execute("INSERT INTO usage_hist(ts, meter, pct) VALUES(?,?,?)",
                 [(now, m["key"], m["pct"]) for m in meters], many=True)
+    PLAN_BACKOFF.update(until=0, n=0)
     set_state("plan_usage", {"status": "ok", "at": now, "last_ok": now, "plan": cred.get("plan"),
                              "token_expires": cred.get("expires"), "meters": meters,
                              "auto_renew": bool(renew)})
+    DB_.kv_set("plan_usage_last", {"last_ok": now, "meters": meters})
 
 
 def claude_account():
@@ -1731,6 +1767,7 @@ def scheduler():
                 threading.Thread(target=run, args=(name, fn), daemon=True, name=name).start()
         if KICK.wait(5):
             KICK.clear()
+            PLAN_FORCE.set()
             for name in ("stock", "peers", "status", "incidents", "news", "plan_usage", "backfill", "daily", "cc_usage"):
                 next_run[name] = 0
 

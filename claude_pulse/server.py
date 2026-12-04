@@ -59,7 +59,7 @@ try:
     ET_TZ = ZoneInfo("America/New_York")
 except ZoneInfoNotFoundError:
     sys.exit("Claude Pulse needs time-zone data. Run:  python -m pip install tzdata")
-VERSION = "1.7.3"
+VERSION = "1.7.4"
 REPO = "hardwaremack-prog/claude-pulse"
 REPO_BRANCH = "main"
 
